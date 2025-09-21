@@ -1,0 +1,71 @@
+---
+- name: Deploy MERN Application to Azure
+  hosts: all
+  become: true
+  vars_files:
+    - group_vars/vault.yml
+  vars:
+    app_name: "{{ app_name | default('mern-devops-app') }}"
+    app_version: "{{ app_version | default('latest') }}"
+    acr_login_server: "{{ acr_login_server }}"
+    deployment_environment: "{{ deployment_environment | default('staging') }}"
+    
+  pre_tasks:
+    - name: Update system packages
+      apt:
+        update_cache: yes
+        cache_valid_time: 3600
+        
+    - name: Install required packages
+      apt:
+        name:
+          - docker.io
+          - docker-compose
+          - curl
+          - jq
+          - unzip
+        state: present
+        
+    - name: Start and enable Docker service
+      systemd:
+        name: docker
+        state: started
+        enabled: yes
+        
+    - name: Add deployment user to docker group
+      user:
+        name: "{{ ansible_user }}"
+        groups: docker
+        append: yes
+        
+  roles:
+    - hardening
+    - app
+    
+  post_tasks:
+    - name: Verify application deployment
+      uri:
+        url: "http://localhost:3000/health"
+        method: GET
+        status_code: 200
+      retries: 5
+      delay: 10
+      
+    - name: Verify API deployment
+      uri:
+        url: "http://localhost:5000/api/health"
+        method: GET
+        status_code: 200
+      retries: 5
+      delay: 10
+      
+    - name: Display deployment summary
+      debug:
+        msg: |
+          Deployment Summary:
+          - Application: {{ app_name }}
+          - Version: {{ app_version }}
+          - Environment: {{ deployment_environment }}
+          - Frontend URL: http://{{ ansible_default_ipv4.address }}:3000
+          - API URL: http://{{ ansible_default_ipv4.address }}:5000
+          - Database: MongoDB running on port 27017

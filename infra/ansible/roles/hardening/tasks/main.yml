@@ -1,0 +1,22 @@
+---
+# Idempotent OS hardening examples
+- name: Ensure unattended-upgrades installed
+  apt:
+    name: unattended-upgrades
+    state: present
+    update_cache: yes
+
+- name: Ensure UFW rules present
+  ufw:
+    rule: allow
+    port: "22"
+    proto: tcp
+    state: enabled
+  become: true
+
+- name: Ensure users exist
+  user:
+    name: deploy
+    shell: /bin/bash
+    state: present
+    create_home: yes

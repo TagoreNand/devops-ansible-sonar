@@ -1,0 +1,8 @@
+---
+- hosts: all
+  become: true
+  tasks:
+    - name: Check for package drift (example)
+      shell: apt-get -s upgrade | wc -l
+      register: apt_check
+    - debug: var=apt_check.stdout

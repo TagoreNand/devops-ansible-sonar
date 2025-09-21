@@ -1,0 +1,220 @@
+---
+- name: Create app user
+  user:
+    name: app
+    state: present
+    create_home: yes
+    shell: /bin/bash
+    groups: docker
+    append: yes
+
+- name: Create application directories
+  file:
+    path: "{{ item }}"
+    state: directory
+    owner: app
+    group: app
+    mode: '0755'
+  loop:
+    - /opt/merndemo
+    - /opt/merndemo/config
+    - /opt/merndemo/logs
+    - /opt/merndemo/data
+    - /var/log/merndemo
+
+- name: Login to Azure Container Registry
+  docker_login:
+    registry: "{{ acr_login_server }}"
+    username: "{{ acr_username }}"
+    password: "{{ acr_password }}"
+  vars:
+    acr_username: "{{ vault_acr_username }}"
+    acr_password: "{{ vault_acr_password }}"
+
+- name: Pull Docker images
+  docker_image:
+    name: "{{ item }}"
+    source: pull
+    force_source: yes
+  loop:
+    - "{{ acr_login_server }}/{{ app_name }}-frontend:{{ app_version }}"
+    - "{{ acr_login_server }}/{{ app_name }}-backend:{{ app_version }}"
+    - "mongo:6"
+
+- name: Create docker network
+  docker_network:
+    name: merndemo-network
+    driver: bridge
+    state: present
+
+- name: Deploy MongoDB container
+  docker_container:
+    name: merndemo-mongo
+    image: mongo:6
+    state: started
+    restart_policy: always
+    networks:
+      - name: merndemo-network
+    ports:
+      - "27017:27017"
+    env:
+      MONGO_INITDB_ROOT_USERNAME: "{{ vault_mongo_root_username }}"
+      MONGO_INITDB_ROOT_PASSWORD: "{{ vault_mongo_root_password }}"
+      MONGO_INITDB_DATABASE: "{{ vault_mongo_database }}"
+    volumes:
+      - "/opt/merndemo/data:/data/db"
+    log_driver: json-file
+    log_options:
+      max-size: "10m"
+      max-file: "3"
+
+- name: Deploy Backend container
+  docker_container:
+    name: merndemo-backend
+    image: "{{ acr_login_server }}/{{ app_name }}-backend:{{ app_version }}"
+    state: started
+    restart_policy: always
+    networks:
+      - name: merndemo-network
+    ports:
+      - "5000:5000"
+    env:
+      NODE_ENV: production
+      PORT: "5000"
+      MONGODB_URI: "mongodb://{{ vault_mongo_root_username }}:{{ vault_mongo_root_password }}@merndemo-mongo:27017/{{ vault_mongo_database }}?authSource=admin"
+      JWT_SECRET: "{{ vault_jwt_secret }}"
+    depends_on:
+      - merndemo-mongo
+    log_driver: json-file
+    log_options:
+      max-size: "10m"
+      max-file: "3"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:5000/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+- name: Deploy Frontend container
+  docker_container:
+    name: merndemo-frontend
+    image: "{{ acr_login_server }}/{{ app_name }}-frontend:{{ app_version }}"
+    state: started
+    restart_policy: always
+    networks:
+      - name: merndemo-network
+    ports:
+      - "3000:3000"
+    env:
+      NODE_ENV: production
+      REACT_APP_API_URL: "http://localhost:5000"
+    depends_on:
+      - merndemo-backend
+    log_driver: json-file
+    log_options:
+      max-size: "10m"
+      max-file: "3"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+- name: Create systemd service for application monitoring
+  copy:
+    dest: /etc/systemd/system/merndemo-monitor.service
+    content: |
+      [Unit]
+      Description=MERN Demo Application Monitor
+      After=docker.service
+      Requires=docker.service
+      
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/bin/docker ps --filter "name=merndemo" --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}"
+      
+      [Install]
+      WantedBy=multi-user.target
+  notify: restart merndemo-monitor
+
+- name: Create log rotation configuration
+  copy:
+    dest: /etc/logrotate.d/merndemo
+    content: |
+      /var/log/merndemo/*.log {
+          daily
+          missingok
+          rotate 7
+          compress
+          delaycompress
+          notifempty
+          create 644 app app
+      }
+
+- name: Set up monitoring script
+  copy:
+    dest: /opt/merndemo/monitor.sh
+    mode: '0755'
+    owner: app
+    group: app
+    content: |
+      #!/bin/bash
+      
+      # Check container health
+      containers=("merndemo-frontend" "merndemo-backend" "merndemo-mongo")
+      
+      for container in "${containers[@]}"; do
+          if ! docker ps | grep -q "$container"; then
+              echo "$(date): Container $container is not running" >> /var/log/merndemo/monitor.log
+              docker start "$container" 2>&1 >> /var/log/merndemo/monitor.log
+          fi
+      done
+      
+      # Health check
+      if ! curl -f http://localhost:3000/health > /dev/null 2>&1; then
+          echo "$(date): Frontend health check failed" >> /var/log/merndemo/monitor.log
+      fi
+      
+      if ! curl -f http://localhost:5000/api/health > /dev/null 2>&1; then
+          echo "$(date): Backend health check failed" >> /var/log/merndemo/monitor.log
+      fi
+
+- name: Set up monitoring cron job
+  cron:
+    name: "MERN Demo Monitor"
+    minute: "*/5"
+    job: "/opt/merndemo/monitor.sh"
+    user: app
+
+- name: Create backup script
+  copy:
+    dest: /opt/merndemo/backup.sh
+    mode: '0755'
+    owner: app
+    group: app
+    content: |
+      #!/bin/bash
+      
+      BACKUP_DIR="/opt/merndemo/backups"
+      DATE=$(date +%Y%m%d_%H%M%S)
+      
+      mkdir -p "$BACKUP_DIR"
+      
+      # Backup MongoDB
+      docker exec merndemo-mongo mongodump --out /data/backup_$DATE
+      docker cp merndemo-mongo:/data/backup_$DATE "$BACKUP_DIR/mongo_backup_$DATE"
+      
+      # Cleanup old backups (keep last 7 days)
+      find "$BACKUP_DIR" -type d -name "mongo_backup_*" -mtime +7 -exec rm -rf {} +
+      
+      echo "$(date): Backup completed - $BACKUP_DIR/mongo_backup_$DATE" >> /var/log/merndemo/backup.log
+
+- name: Set up backup cron job
+  cron:
+    name: "MERN Demo Backup"
+    hour: "2"
+    minute: "0"
+    job: "/opt/merndemo/backup.sh"
+    user: app

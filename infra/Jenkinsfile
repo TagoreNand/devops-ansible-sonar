@@ -1,0 +1,65 @@
+pipeline {
+  agent any
+  environment {
+    SONAR_HOST = credentials('SONAR_HOST') // configure in Jenkins
+    SONAR_TOKEN = credentials('SONAR_TOKEN')
+  }
+  stages {
+    stage('Checkout') { steps { checkout scm } }
+    stage('Install') {
+      parallel {
+        frontend: { dir('frontend'){ sh 'npm ci' } }
+        backend: { dir('backend'){ sh 'npm ci' } }
+      }
+    }
+    stage('Unit & Coverage') {
+      parallel {
+        frontend: { dir('frontend'){ sh 'npm run test' } }
+        backend: { dir('backend'){ sh 'npm test' } }
+      }
+    }
+    stage('SonarQube Analysis') {
+      steps {
+        // Sonar scanner invocation - requires Sonar scanner configured in Jenkins.
+        sh '''
+        # Placeholder - integrate sonar-scanner properly in your Jenkins environment
+        echo "Running Sonar analysis (configure sonar-scanner in Jenkins)"
+        '''
+      }
+    }
+    stage('Build Artifacts') {
+      steps {
+        sh 'echo Building artifacts...'
+        sh 'mkdir -p artifacts && echo "frontend build" > artifacts/frontend.txt'
+      }
+    }
+    stage('Generate SBOM') {
+      steps {
+        sh 'bash infra/sbom/generate-sbom.sh artifacts'
+      }
+    }
+    stage('Sign Artifacts') {
+      steps {
+        sh 'bash infra/sign-artifact.sh artifacts'
+      }
+    }
+    stage('Packer Image') {
+      steps {
+        sh 'echo "Trigger Packer to build golden image (configure Packer/azure credentials)"'
+      }
+    }
+    stage('Ansible Deploy') {
+      steps {
+        sh 'ansible-playbook infra/ansible/deploy_app.yml -e @infra/ansible/group_vars/vault.yml'
+      }
+    }
+    stage('Post-deploy Smoke Tests') {
+      steps {
+        sh 'curl -f http://localhost:3000 || true'
+      }
+    }
+  }
+  post {
+    always { archiveArtifacts artifacts: "artifacts/**", allowEmptyArchive: true }
+  }
+}

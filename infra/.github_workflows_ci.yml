@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    env:
+      NODE_OPTIONS: "--max_old_space_size=4096"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 18
+      - name: Install backend deps
+        run: |
+          cd backend
+          npm ci
+      - name: Run backend tests
+        run: |
+          cd backend
+          npm test
+      - name: Install frontend deps
+        run: |
+          cd frontend
+          npm ci
+      - name: Run frontend tests
+        run: |
+          cd frontend
+          npm run test
+      - name: Generate SBOM (syft)
+        run: |
+          mkdir -p artifacts
+          sudo apt-get update && sudo apt-get install -y ca-certificates
+          # syft is expected to be installed on CI runner; placeholder:
+          echo "syft packages, images -> artifacts/sbom.json"
+      - name: Sonar quality gate (placeholder)
+        run: |
+          echo "Call SonarCloud or SonarQube scanner here. Fail build if gate fails."
